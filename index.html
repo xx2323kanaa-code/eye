@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Finger Gaze Stabilization Counter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<style>
+body{
+  margin:0;
+  background:#fff;
+  color:#000;
+  font-family:system-ui, sans-serif;
+}
+#title{ padding:6px; font-weight:bold; }
+#countNow{ font-size:24px; padding:6px; }
+#video{
+  width:100vw;
+  height:60vh;
+  object-fit:cover;
+  background:#000;
+}
+#overlay{
+  position:absolute;
+  left:0; top:0;
+  pointer-events:none;
+}
+#panel{
+  position:fixed;
+  bottom:0; left:0; right:0;
+  background:#f0f0f0;
+  border-top:1px solid #999;
+}
+button, select{
+  margin:4px;
+  padding:6px;
+}
+#alert{
+  padding:6px;
+  color:#c00;
+  opacity:0;
+  transition:opacity 0.3s;
+}
+#hud{
+  display:none;
+  font-size:12px;
+  max-height:180px;
+  overflow:auto;
+  white-space:pre;
+  border-top:1px dashed #999;
+  padding:4px;
+}
+</style>
+</head>
+
+<body>
+
+<div id="title">Finger Gaze Stabilization Counter</div>
+<div id="countNow">Now: 0</div>
+
+<div style="position:relative">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="overlay"></canvas>
+</div>
+
+<div id="panel">
+  <button id="startBtn">📷 Start Camera</button>
+
+  <select id="mode">
+    <option value="UPDOWN">UP / DOWN</option>
+    <option value="LEFTRIGHT">LEFT / RIGHT</option>
+  </select>
+
+  <button id="hudBtn">HUD</button>
+  <button id="copyHudBtn">📋 Copy HUD</button>
+  <button id="csvBtn">CSV</button>
+
+  <div id="alert"></div>
+  <div id="hud"></div>
+</div>
+
+<script>
+/* ===== DOM ===== */
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const countNow = document.getElementById("countNow");
+const hud = document.getElementById("hud");
+const alertBox = document.getElementById("alert");
+
+/* ===== 状態 ===== */
+let stream=null, running=false;
+let lastX=null, lastY=null;
+let stopFrames=0;
+let state="CENTER";
+let sessionCount=0;
+let logs=[];
+
+const MAX_LOGS=300;
+
+/* ===== チューニング ===== */
+const STOP_THRESH = 2;
+const STOP_FRAMES = 12;
+const MOVE_THRESH = 8;
+const JUMP_CUT = 120;
+const LOCK_MS = 600;
+let lastEventTime=0;
+
+/* ===== カメラ ===== */
+async function startCamera(){
+  stream = await navigator.mediaDevices.getUserMedia({
+    video:{ facingMode:"user" }
+  });
+  video.srcObject = stream;
+  await video.play();
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+}
+function stopCamera(){
+  if(stream){
+    stream.getTracks().forEach(t=>t.stop());
+    stream=null;
+  }
+}
+
+/* ===== UI ===== */
+document.getElementById("startBtn").onclick = async()=>{
+  if(!running){
+    await startCamera();
+    running=true;
+    sessionCount=0;
+    countNow.textContent="Now: 0";
+    logs.push("=== SESSION START ===");
+    state="CENTER";
+    detectLoop();
+    document.getElementById("startBtn").textContent="⏹ Stop";
+  }else{
+    running=false;
+    stopCamera();
+    logs.push("=== SESSION END ===");
+    document.getElementById("startBtn").textContent="📷 Start Camera";
+  }
+};
+
+document.getElementById("hudBtn").onclick=()=>{
+  hud.style.display = hud.style.display==="none"?"block":"none";
+};
+
+document.getElementById("copyHudBtn").onclick=async()=>{
+  await navigator.clipboard.writeText(logs.join("\n"));
+};
+
+document.getElementById("csvBtn").onclick=()=>{
+  const date=new Date().toISOString().slice(0,10);
+  let csv="date,session_count\n";
+  csv+=`${date},${sessionCount}\n`;
+  const blob=new Blob([csv],{type:"text/csv"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download=`FingerGaze_${date}.csv`;
+  a.click();
+};
+
+/* ===== アラート ===== */
+function gentleAlert(msg){
+  alertBox.textContent = msg;
+  alertBox.style.opacity=1;
+  setTimeout(()=>alertBox.style.opacity=0,700);
+}
+
+/* ===== オレンジ検出 ===== */
+function detectOrange(){
+  ctx.drawImage(video,0,0,160,120);
+  const img = ctx.getImageData(0,0,160,120).data;
+
+  let sx=0, sy=0, n=0;
+
+  for(let i=0;i<img.length;i+=4){
+    const r=img[i], g=img[i+1], b=img[i+2];
+
+    // 簡易オレンジ判定
+    if(r>150 && g>80 && g<200 && b<100){
+      const idx=i/4;
+      const x=idx%160;
+      const y=Math.floor(idx/160);
+      sx+=x; sy+=y; n++;
+    }
+  }
+  if(n<50) return null;
+  return { x:sx/n, y:sy/n };
+}
+
+/* ===== メインループ ===== */
+function detectLoop(){
+  if(!running) return;
+
+  const p = detectOrange();
+  if(p){
+    const now = performance.now();
+    const dx = lastX!==null ? p.x-lastX : 0;
+    const dy = lastY!==null ? p.y-lastY : 0;
+
+    const mode=document.getElementById("mode").value;
+    const d = mode==="UPDOWN" ? dy : dx;
+
+    if(Math.abs(d)<STOP_THRESH){
+      stopFrames++;
+    }else{
+      stopFrames=0;
+    }
+    const isStopped = stopFrames>=STOP_FRAMES;
+
+    if(Math.abs(d)>JUMP_CUT){
+      gentleAlert("速すぎます");
+      state="CENTER";
+    }
+
+    if(state==="CENTER"){
+      if(!isStopped){
+        gentleAlert("中央で止めてください");
+      }else if(Math.abs(d)>MOVE_THRESH){
+        state="MOVE";
+      }
+    }
+    else if(state==="MOVE"){
+      if(isStopped){
+        state="EDGE";
+      }
+    }
+    else if(state==="EDGE"){
+      if(isStopped && (now-lastEventTime)>LOCK_MS){
+        sessionCount++;
+        countNow.textContent="Now: "+sessionCount;
+        lastEventTime=now;
+        state="CENTER";
+      }
+    }
+
+    logs.push(
+      `dx:${dx.toFixed(1)} dy:${dy.toFixed(1)} stop:${isStopped} state:${state}`
+    );
+    if(logs.length>MAX_LOGS) logs.shift();
+    hud.textContent=logs.join("\n");
+
+    lastX=p.x; lastY=p.y;
+  }
+
+  requestAnimationFrame(detectLoop);
+}
+</script>
+
+</body>
+</html>
